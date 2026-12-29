@@ -1,0 +1,21 @@
+name: CI
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - run: pip install -r backend/requirements.txt -r requirements-local.txt -r requirements-dev.txt pip-audit
+      - run: ruff check --select E9,F63,F7,F82 backend rag frontend local_app.py local_rag tests scripts
+      - run: pytest -q
+      - run: pip-audit -r backend/requirements.txt
+      - run: docker build -f backend/Dockerfile -t rag-backend:test .
+      - run: docker build -f frontend/Dockerfile -t rag-frontend:test .

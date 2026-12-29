@@ -1,0 +1,58 @@
+name: Deploy
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: GitHub environment to deploy
+        type: choice
+        options: [dev, production]
+        required: true
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - name: Validate before deployment
+        run: |
+          pip install -r backend/requirements.txt -r requirements-local.txt -r requirements-dev.txt
+          ruff check --select E9,F63,F7,F82 backend rag frontend local_app.py local_rag tests scripts
+          pytest -q
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOYER_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - name: Build and push immutable images
+        env:
+          PROJECT: ${{ vars.GCP_PROJECT_ID }}
+          REGION: ${{ vars.GCP_REGION }}
+          REPOSITORY: ${{ vars.ARTIFACT_REPOSITORY }}
+          SHA: ${{ github.sha }}
+        run: |
+          gcloud auth configure-docker "$REGION-docker.pkg.dev" --quiet
+          BASE="$REGION-docker.pkg.dev/$PROJECT/$REPOSITORY"
+          docker build -f backend/Dockerfile -t "$BASE/backend:$SHA" .
+          docker build -f frontend/Dockerfile -t "$BASE/frontend:$SHA" .
+          docker push "$BASE/backend:$SHA"
+          docker push "$BASE/frontend:$SHA"
+      - name: Deploy and smoke test
+        env:
+          PROJECT: ${{ vars.GCP_PROJECT_ID }}
+          REGION: ${{ vars.GCP_REGION }}
+          REPOSITORY: ${{ vars.ARTIFACT_REPOSITORY }}
+          SUFFIX: ${{ vars.SERVICE_SUFFIX }}
+          SHA: ${{ github.sha }}
+        run: |
+          BASE="$REGION-docker.pkg.dev/$PROJECT/$REPOSITORY"
+          gcloud run services update "rag-backend-$SUFFIX" --project "$PROJECT" --region "$REGION" --image "$BASE/backend:$SHA" --quiet
+          gcloud run services update "rag-frontend-$SUFFIX" --project "$PROJECT" --region "$REGION" --image "$BASE/frontend:$SHA" --quiet
+          URL=$(gcloud run services describe "rag-backend-$SUFFIX" --project "$PROJECT" --region "$REGION" --format='value(status.url)')
+          curl --fail --retry 5 --retry-delay 5 "$URL/ready"
